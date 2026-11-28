@@ -2,7 +2,7 @@
 Client SDK for the **lens-swarm**: a CPU-native consensus answer service with plurality
 confidence gates and a hash-chained receipt for every response.
 
-- All inference is server-side. The package is **inert without an account** — no local model, no offline mode.
+- Runs inference through the hosted API. Sign up for an account to use the client; an internet connection is required.
 - Free trial tier: **140 requests/day** per account (500 lifetime, 14-day window). Live numbers: `GET /v1/swarm/status`.
 
 ```
@@ -17,8 +17,8 @@ custody receipts (1290+, zero escapes). Claims are graded; see provider disclosu
 ## Swarm control plane (live — production edge >= 1.8.7)
 
 Register your own swarm of up to **500 agents** per account and drive it through four
-routes plus the judge. Everything stays server-side; the plane is contract-only here —
-no internals are documented or shipped by this SDK.
+routes plus the judge. This SDK documents the public API; model execution and
+control logic run on the hosted service.
 
 | Method | Route | Costs quota? |
 |---|---|---|
@@ -74,9 +74,7 @@ s.verify(r["receipt"])            # integrity-only check anyone can run
 
 `model_family` accepts the advertised aliases: **`phi-2`** and **`Qwen2.5-1.5B` /
 `Qwen2.5-1.5B-Instruct`** resolve server-side to their certified heads; canonical ids
-(`qwen2.5-0.5b-inst`, `tinyllama-1.1b-chat`, ...) work directly. The live serving/cert
-matrix is whatever `GET /v1/swarm/models` answers at call time — certification internals
-are no longer disclosed by that route (`cert` reports `disclosed: false`), and this SDK
-never ships, computes, or caches them. Certification is not deployment entitlement:
-entropy flags fire only where the admin enables the feature. No model's raw logits or
-weights leave the boundary.
+(`qwen2.5-0.5b-inst`, `tinyllama-1.1b-chat`, ...) work directly. Use `GET /v1/swarm/models` for the current serving and certification matrix.
+Certification and live availability are separate statuses; entropy flags are available
+where enabled on the service. Certification details, raw logits, and model weights
+remain server-side (`cert` reports `disclosed: false`).
