@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "proprioceptive-swarm"
-version = "0.1.9"
+version = "0.1.13"
 description = "Client SDK for the Proprioceptive AI lens-swarm: CPU consensus answering with confidence gates, verdict hooks, a live 500-agent swarm control plane with quota-shared gates and a positional de-bias judge, batch runs, receipted audit trail export, and owner-only receipt inclusion proofs. Requires account signup; inert without an API key."
 readme = "README.md"
 requires-python = ">=3.8"
@@ -12,5 +12,10 @@ authors = [{name = "Proprioceptive AI"}]
 dependencies = []
 [tool.setuptools]
 packages = ["proprioceptive_swarm"]
+[project.urls]
+Homepage = "https://proprioceptiveai.com/products/swarm/"
+Documentation = "https://api.proprioceptiveai.com/docs"
+Source = "https://github.com/Loganwins/proprioceptive-swarm"
+Issues = "https://github.com/Loganwins/proprioceptive-swarm/issues"
 [project.scripts]
 palswarm = "proprioceptive_swarm.cli:main"

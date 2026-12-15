@@ -137,7 +137,7 @@ class StubCase(unittest.TestCase):
 # ---------------------------------------------------------------- version meta
 class TestVersion(unittest.TestCase):
     def test_pkg_version(self):
-        self.assertEqual(pkg.__version__, "0.1.9")
+        self.assertEqual(pkg.__version__, "0.1.13")
 
     def test_exports(self):
         self.assertEqual(sorted(pkg.__all__), sorted(["Swarm", "SwarmNotAuthorized", "SwarmError"]))

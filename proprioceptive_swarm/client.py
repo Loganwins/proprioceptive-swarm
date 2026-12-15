@@ -2,13 +2,16 @@ import hashlib, json, math, os, time, urllib.parse, urllib.request, urllib.error
 from typing import Sequence
 
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
-    """Never let the API key ride a redirect to another host; POST redirects get refused."""
+    """Never let the API key ride a redirect to another host OR survive an HTTPS->HTTP
+    scheme downgrade (same-host included, 0.1.12); POST redirects get refused."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if req.data is not None and code in (301, 302, 303):
             raise urllib.error.HTTPError(newurl, code, "redirect refused for POST", headers, fp)
         from urllib.parse import urlparse
         newreq = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if newreq is not None and urlparse(req.full_url).netloc != urlparse(newurl).netloc:
+        old, new = urlparse(req.full_url), urlparse(newurl)
+        downgrade = old.scheme == "https" and new.scheme != "https"
+        if newreq is not None and (old.netloc != new.netloc or downgrade):
             for hdr in ("X-API-Key", "Authorization"):
                 if newreq.has_header(hdr): newreq.remove_header(hdr)
                 for d in (getattr(newreq, "headers", {}), getattr(newreq, "unredirected_hdrs", {})):
@@ -34,7 +37,13 @@ def _state16(state):
         raise SwarmError("state must contain only numbers (got %s); nothing was sent"
                          % next(type(x).__name__ for x in st
                                 if isinstance(x, bool) or not isinstance(x, (int, float))))
-    feats = [float(x) for x in st]
+    feats = []
+    for i, x in enumerate(st):
+        try:
+            feats.append(float(x))
+        except (OverflowError, ValueError) as err:
+            raise SwarmError("state values must be finite float64 numbers (index %d is out "
+                             "of float range); nothing was sent" % i) from err
     if not all(math.isfinite(y) for y in feats):
         bad = next(i for i, y in enumerate(feats) if not math.isfinite(y))
         raise SwarmError("state must be finite (index %d is NaN or +/-inf); nothing was sent" % bad)
@@ -61,12 +70,12 @@ def _post(path, obj=None, key=None, timeout=180):
             body = json.loads(e.read())
             if not isinstance(body, dict): body = {"error": "malformed error body"}
         except Exception: body = {"error": "unreadable error body"}
-        if e.code in (401, 403): raise SwarmNotAuthorized()
+        if e.code in (401, 403): raise SwarmNotAuthorized() from e
         if e.code == 429:
-            raise SwarmError(body.get("error") or ("limit reached: %s" % body.get("limit")))
-        raise SwarmError("HTTP %s: %s" % (e.code, str(body.get("error", "?"))[:200]))
+            raise SwarmError(body.get("error") or ("limit reached: %s" % body.get("limit"))) from e
+        raise SwarmError("HTTP %s: %s" % (e.code, str(body.get("error", "?"))[:200])) from e
     except Exception as e:
-        raise SwarmError("network: %s" % type(e).__name__)
+        raise SwarmError("network: %s" % type(e).__name__) from e
 
 def _get(path, key=None, timeout=60):
     """GET a JSON object response through the guarded opener (same error posture as status())."""
@@ -87,6 +96,122 @@ def _get(path, key=None, timeout=60):
     except SwarmError: raise
     except Exception as e:
         raise SwarmError("network: %s" % type(e).__name__)
+
+
+_BUNDLE_SCHEMA_V1 = "lens-receipt-bundle-v1"
+_HEX64 = set("0123456789abcdef")
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_pos_int(v):
+    return _is_int(v) and v > 0
+
+
+def _verify_envelope(bundle, events):
+    """True only when the envelope claims of an export bundle are consistent with the
+    SIGNED event content and the walk invariants the server's export builder enforces
+    (lens-receipt-bundle-v1, edge >= 1.8.3; anchors read off the shipped 1.8.8h
+    _build_bundle - no new signing scheme). The server never signs the envelope
+    separately; it does not need to: client_id lives inside every record's signed
+    payload and filters the walk, chain_unparseable_at/head_index/index come from the
+    genesis-to-head walk that BREAKS at the corrupt line, and since/until bound the
+    signed per-event ts. Envelope checks fire on the fields actually PRESENT, so legacy
+    schema-less bundles keep working; a v1-tagged bundle must additionally carry the
+    fields the server always emits. Returns False on a claim contradicting signed
+    content (verification failure = tamper signal); raises SwarmError only for an
+    unknown schema (an envelope contract we cannot interpret). See Swarm.verify_export().
+    """
+    schema = bundle.get("schema")
+    if schema is not None and schema != _BUNDLE_SCHEMA_V1:
+        raise SwarmError("unknown export bundle schema %r: envelope claims cannot be "
+                         "verified under a contract this client does not know" % (schema,))
+    v1 = schema == _BUNDLE_SCHEMA_V1
+
+    # Identity: the export includes ONLY records whose SIGNED client_id equals the
+    # server-resolved account id, so the envelope claim must match every event payload.
+    if "client_id" in bundle:
+        cid = bundle["client_id"]
+        if not isinstance(cid, str) or not cid:
+            return False
+        for e in events:
+            if not isinstance(e, dict) or e.get("client_id") != cid:
+                return False                    # unanchored claim: mutation or foreign record
+    elif v1:
+        return False                            # v1 without an identity claim is not server shape
+
+    if v1:  # walk meta the builder always adds; stripping it would silently disarm order/splice checks
+        for e in events:
+            if (not isinstance(e, dict) or not _is_int(e.get("index"))
+                    or not isinstance(e.get("prev_sha"), str) or not _is_int(e.get("ts"))):
+                return False
+
+    head_index = bundle["head_index"] if "head_index" in bundle else None
+
+    # Integrity flag: genuine chain_unparseable_at is the corrupt LINE position - the
+    # walk stopped there, so it is a positive int, equals head_index, and exceeds every
+    # included event index. Injected or altered flags fail here.
+    if "chain_unparseable_at" in bundle:
+        flag = bundle["chain_unparseable_at"]
+        if not _is_pos_int(flag):
+            return False
+        for e in events:
+            idx = e.get("index") if isinstance(e, dict) else None
+            if _is_int(idx) and idx >= flag:
+                return False
+        if head_index is not None and flag != head_index:
+            return False
+
+    # Export selectors: since/until bound the walk over the signed ts (server rule
+    # int(ts or 0)); a genuine bundle carries no event outside its declared window.
+    for name in ("since", "until"):
+        v = bundle.get(name)
+        if v is not None and not _is_int(v):
+            return False
+    since, until = bundle.get("since"), bundle.get("until")
+    if since is not None and until is not None and since > until:
+        return False
+    if since is not None or until is not None:
+        for e in events:
+            ts = e.get("ts") if isinstance(e, dict) else None
+            try:
+                ts_eff = int(ts or 0)
+            except (TypeError, ValueError):
+                return False
+            if (since is not None and ts_eff < since) or (until is not None and ts_eff > until):
+                return False
+
+    # Head anchors: head_index bounds every index; head_sha is "" (nothing parsed) or
+    # 64-hex, and when the last included event sits AT the head line its signed sha IS
+    # head_sha. (With foreign lines after it, head_sha is the server proof/verify
+    # anchor - not cross-checkable offline, and not claimed here.)
+    if head_index is not None:
+        if not _is_pos_int(head_index):
+            return False
+        for e in events:
+            idx = e.get("index") if isinstance(e, dict) else None
+            if _is_int(idx) and idx > head_index:
+                return False
+    if "head_sha" in bundle:
+        hs = bundle["head_sha"]
+        if not (hs == "" or (isinstance(hs, str) and len(hs) == 64 and not (set(hs) - _HEX64))):
+            return False
+        if (head_index is not None and _is_int(head_index) and events
+                and isinstance(events[-1], dict) and events[-1].get("index") == head_index
+                and events[-1].get("sha") != hs):
+            return False
+
+    # Plain type claims: the server emits fixed shapes; garbage here is tampered metadata.
+    if "truncated" in bundle and not isinstance(bundle["truncated"], bool):
+        return False
+    if "product" in bundle and not isinstance(bundle["product"], str):
+        return False
+    if "generated_ts" in bundle and not _is_int(bundle["generated_ts"]):
+        return False
+    return True
+
 
 class Swarm:
     """Gated consensus client. answer() returns selected option, agreement,
@@ -261,25 +386,40 @@ class Swarm:
     def export(self, since=None, until=None):
         """GET /v1/swarm/export?since=<ts>&until=<ts> — fetch the caller's receipt-chain
         export bundle as a dict {"events": [ledger records...], ...}. since/until are
-        optional epoch-second bounds; None omits the param. Validate any returned bundle
-        with verify_export() before trusting it."""
+        optional epoch-second bounds; None omits the param. CLIENT-SIDE GUARD (0.1.12):
+        a bound must be a finite whole number — bool, NaN, +/-inf and fractional values
+        raise SwarmError BEFORE the wire instead of overflowing or silently truncating;
+        integer-valued floats ("1796441965.0") and digit strings are accepted unchanged.
+        Validate any returned bundle with verify_export() before trusting it."""
         if not self.key: raise SwarmNotAuthorized()
         params = {}
         for name, val in (("since", since), ("until", until)):
             if val is not None:
                 if isinstance(val, bool):
                     raise SwarmError("%s must be an epoch-seconds integer" % name)
-                try: val = int(val)
+                try:
+                    ival = int(val)
+                except OverflowError as e:      # float('inf') / float('nan')
+                    raise SwarmError("%s must be a finite epoch-seconds integer; nothing "
+                                     "was sent" % name) from e
                 except (TypeError, ValueError):
                     raise SwarmError("%s must be an epoch-seconds integer" % name)
-                params[name] = val
+                try:
+                    whole = (val == ival)       # 1796441965.5 -> False: never truncate silently
+                except Exception:
+                    whole = True
+                if not whole:
+                    raise SwarmError("%s must be a whole epoch-seconds integer (got %r); "
+                                     "refusing to truncate; nothing was sent" % (name, val))
+                params[name] = ival
         qs = ("?" + urllib.parse.urlencode(params)) if params else ""
         return _get("/v1/swarm/export" + qs, key=self.key)
 
     def verify_export(self, bundle):
-        """Walk an export bundle's hash chain and return True only if every link recomputes.
-        Chain convention (mirrors the server's receipt() writer and verify_bundle exactly,
-        lens-swarm edge >= 1.8.3):
+        """Walk an export bundle's hash chain and return True only if every link recomputes
+        AND the event sequence is coherent AND every envelope claim is consistent with the
+        signed chain content. Chain convention (mirrors the server's receipt() writer and
+        verify_bundle exactly, lens-swarm edge >= 1.8.3):
           * signed payload = record minus the chain/meta keys {sha, prev, prev_sha, index,
             event_type}; raw = json.dumps(payload, sort_keys=True);
           * sha = sha256(PREV_FULL_SHA + raw) where PREV_FULL_SHA is the record's own
@@ -288,20 +428,67 @@ class Swarm:
           * in bundle form, when consecutive events are adjacent in the global ledger
             (index difference == 1) the embedded prev_sha must equal the preceding event's
             sha - catches splicing; a gap is an honest cross-client omission, not a break.
-        An empty events list is vacuously intact (True). A bundle that is not a dict with
-        an "events" list raises SwarmError (shape problem, not a chain verdict)."""
+        Sequence and completeness checks (0.1.12, adversarial-audit fix S3):
+          * duplicate-event rejection: no two records may carry the same event id (sha);
+          * order check: where global ledger indices are present they must be STRICTLY
+            increasing - a reversed or duplicated sequence never verifies;
+          * expected-count check: if the bundle declares an integer "count" (the server's
+            lens-receipt-bundle-v1 does), it must equal len(events) - dropping the tail
+            (truncation) fails here even though every surviving hash still recomputes.
+        ENVELOPE BINDING (0.1.13, adversarial audit 2026-11-27 item 5: changing the outer
+        client_id or chain_unparseable_at used to verify OK). The server does not sign the
+        envelope separately - it does not need to: each claim already has an anchor inside
+        signed or walk-guaranteed material, and this method verifies that anchor:
+          * client_id: every ledger record carries client_id INSIDE its signed payload and
+            the export filters records on it - so the envelope's client_id must be a
+            non-empty string and equal every event's signed client_id; mutating either
+            side now fails verification;
+          * chain_unparseable_at: the server's genesis-to-head walk BREAKS at the corrupt
+            ledger line, so a genuine flag is a positive int equal to head_index and every
+            included event index is strictly below it - injected or altered flags fail;
+          * since/until: selectors over the signed per-event ts - no genuine bundle carries
+            an event outside its declared window and never since > until;
+          * head_index/head_sha: head_index bounds every index; head_sha is 64-hex (or ""
+            for a never-parsed ledger) and must equal the last event's sha when that event
+            sits AT the head line. (When other clients' lines follow, head_sha is a server
+            proof/verify anchor - not cross-checkable offline, and not claimed here.)
+        A bundle declaring schema "lens-receipt-bundle-v1" is additionally required to carry
+        the envelope fields the server always emits (client_id; per-event int index,
+        prev_sha string and int ts). An unknown non-null schema raises SwarmError: claims of
+        an envelope contract this client does not know cannot be verified (fail-closed; a
+        shape problem, not a chain verdict). Legacy schema-less bundles keep their current
+        semantics - envelope checks fire on the fields actually present.
+        DESIGN CHOICE (documented, unchanged): an EMPTY events list is vacuously intact
+        (True) — a zero-receipt export is valid; completeness of a NON-empty export is
+        established only against the declared count, and delivery/authenticity of the
+        whole ledger remain the server's head_sha/proof surfaces, not this function's.
+        A bundle that is not a dict with an "events" list raises SwarmError (shape
+        problem, not a chain verdict)."""
         if not isinstance(bundle, dict) or not isinstance(bundle.get("events"), list):
             raise SwarmError("export bundle must be a dict containing an 'events' list")
+        events = bundle["events"]
+        if not _verify_envelope(bundle, events):
+            return False
+        count = bundle.get("count")
+        if isinstance(count, int) and not isinstance(count, bool) and count != len(events):
+            return False
         _META = ("sha", "prev", "prev_sha", "index", "event_type")
         prev = ""
         prev_index = None
-        for e in bundle["events"]:
+        seen_ids = set()
+        for e in events:
             if not isinstance(e, dict) or not isinstance(e.get("sha"), str) or not e.get("sha"):
                 return False
+            if e["sha"] in seen_ids:
+                return False                       # duplicated event id
+            seen_ids.add(e["sha"])
+            idx = e.get("index")
+            if isinstance(idx, int) and not isinstance(idx, bool):
+                if prev_index is not None and idx <= prev_index:
+                    return False                   # reversed or duplicated sequence order
             payload = {k: v for k, v in e.items() if k not in _META}
             if isinstance(e.get("prev_sha"), str):
                 base = e["prev_sha"]
-                idx = e.get("index")
                 if (prev_index is not None and isinstance(idx, int) and idx == prev_index + 1
                         and base != prev):
                     return False
@@ -311,7 +498,7 @@ class Swarm:
             if chk != e["sha"]:
                 return False
             prev = e["sha"]
-            prev_index = e.get("index") if isinstance(e.get("index"), int) else None
+            prev_index = idx if isinstance(idx, int) and not isinstance(idx, bool) else None
         return True
 
     def status(self):
@@ -393,5 +580,31 @@ class Swarm:
                                  "fulfillment is offline; weights never ship.")}
 
     def health(self):
-        return _post("/v1/swarm/health", {}) if False else json.loads(
-            _OPENER.open(API + "/v1/swarm/health", timeout=15).read())
+        """GET /v1/swarm/health — service liveness dict (anonymous, free, 15 s timeout).
+
+        Error posture (0.1.12, adversarial-audit fix S1): every network, status and
+        JSON-parsing failure surfaces as a typed SDK error — SwarmNotAuthorized for
+        401/403, SwarmError otherwise — with the original exception preserved as
+        ``__cause__``. A success body that is not a JSON object is a SwarmError too.
+        Nothing outside these types escapes this method; no bare traceback, ever."""
+        req = urllib.request.Request(API + "/v1/swarm/health")
+        try:
+            with _OPENER.open(req, timeout=15) as r:
+                body = r.read()
+        except urllib.error.HTTPError as e:
+            try:
+                err = json.loads(e.read())
+                if not isinstance(err, dict): err = {}
+            except Exception: err = {}
+            if e.code in (401, 403): raise SwarmNotAuthorized() from e
+            raise SwarmError("HTTP %s: %s" % (e.code, str(err.get("error", "?"))[:200])) from e
+        except Exception as e:
+            raise SwarmError("network: %s" % type(e).__name__) from e
+        try:
+            out = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise SwarmError("malformed health response from service (not JSON)") from e
+        if not isinstance(out, dict):
+            raise SwarmError("malformed health response from service (expected a JSON "
+                             "object, got %s)" % type(out).__name__)
+        return out

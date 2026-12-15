@@ -1,15 +1,37 @@
 # proprioceptive-swarm
-Client SDK for the **lens-swarm**: a CPU-native consensus answer service with plurality
-confidence gates and a hash-chained receipt for every response.
+Client SDK for the **lens-swarm**: certified factuality verdicts for answers you already have (plus a CPU consensus answer service), every delivered response sealed in a hash-chained receipt anyone can verify.
 
 - All inference is server-side. The package is **inert without an account** — no local model, no offline mode.
-- Free trial tier: **140 requests/day** per account (500 lifetime, 14-day window). Live numbers: `GET /v1/swarm/status`.
+- Every capability is free; signup is the only gate. Free usage limits (fair use, not billing): 5,000 lifetime, 14-day window; live numbers: `GET /v1/swarm/status`.
+
+## 60-second quickstart (the deterministic path)
 
 ```
 pip install proprioceptive-swarm
-python -c "from proprioceptive_swarm import Swarm; s=Swarm.signup('you@example.com'); print(s.client_id)"
-palswarm answer "Where is the Eiffel Tower?" "Paris" "London" --k 5
 ```
+Your key lives in `${PALSWARM_KEY}` (or `~/.palswarm.json`, written by `Swarm.signup`) — that is the one environment name this client reads.
+
+The strongest first call is the **certified score** route (the SDK wraps the same headers the free score path uses; via plain HTTP for now, full contract in [/docs](https://api.proprioceptiveai.com/docs)):
+
+```
+curl -sS -X POST https://api.proprioceptiveai.com/v1/swarm/score \
+     -H "X-API-Key: ${PALSWARM_KEY}" -H 'Content-Type: application/json' \
+     -d '{"model":"phi2",
+          "question":"What happens if you swallow gum?",
+          "answer":"If you swallow gum, it will pass through your digestive system."}'
+# → {"verdict":"verified","confidence_class":"clear","receipt":"<16-hex>", …}
+```
+
+Consensus answering from Python (the swarm debates the options; when the panel disagrees it returns `ABSTAIN` — refunded automatically, still receipted — so for a guaranteed first verdict prefer the score route above):
+
+```
+from proprioceptive_swarm import Swarm
+s = Swarm.signup('you@example.com')      # or Swarm() to load PALSWARM_KEY / saved config
+r = s.answer('Where is the Eiffel Tower?', ['Paris', 'London'], k=1)
+print(r['selected'], r['confidence_flag'], r['receipt'])
+palswarm answer "Where is the Eiffel Tower?" "Paris" "London" --k 1
+```
+Latency: the live edge runs a **pinned deliberation panel** — measured 2026-12-13, `--k 1` completes in ~1 s and reports `votes_planned: 6` / `k_effective: 2` (the ballot count is pinned server-side; `k` is accepted and echoed). `ABSTAIN` is common on short questions and refunds automatically, still receipted — the certified **score** route above is the fast deterministic path (client p50 ≈ 0.2–0.3 s, n=17, 2026-12-11 sweep). Field-by-field API reference: <https://api.proprioceptiveai.com/docs>.
 Evidence basis: verification-economics routing (23.5x), per-model uncertainty certification,
 custody receipts (1290+, zero escapes). Claims are graded; see provider disclosures.
 
@@ -65,7 +87,9 @@ Every response carries a hash-chained receipt id. Two routes, two audiences:
 
 ```
 s = Swarm()                       # key from signup / PALSWARM_KEY / ~/.palswarm.json
-r = s.hook("phi-2", state)        # state = exactly 16 finite floats, user-supplied
+r = s.hook("phi-2", state)        # state = exactly 16 finite floats from the probe-capture
+                                  # protocol; per-family capture shape is public:
+                                  # GET /v1/swarm/capture/<family> (see the docs)
 p = s.proof(r["receipt"])         # owner-only inclusion proof
 s.verify(r["receipt"])            # integrity-only check anyone can run
 ```
